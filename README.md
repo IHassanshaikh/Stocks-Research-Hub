@@ -1,6 +1,8 @@
 <div align="center">
 
-# 📈 PSX Research Hub
+<img src="app/static/logo.jpg" alt="Stocks Research Hub Logo" width="84" style="border-radius:18px" />
+
+# Stocks Research Hub
 
 **Real-Time Pakistan Stock Exchange Research, Algorithmic Signal Engine & Hallucination-Proof AI Assistant**
 
@@ -11,6 +13,10 @@
 [![ECWoC](https://img.shields.io/badge/Hackathon-ECWoC-257de0.svg)](https://ecwoc.devpost.com/)
 
 *Built for **Elite Coders Winter of Code (ECWoC)** — transparent quantitative analysis, live Pakistani business news, and an AI research assistant that **cannot invent numbers**.*
+
+<br />
+
+<img src="docs/thumbnail.jpg" alt="Stocks Research Hub Banner" width="100%" />
 
 </div>
 
