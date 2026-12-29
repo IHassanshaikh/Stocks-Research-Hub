@@ -9,13 +9,14 @@ Source: https://www.psx.com.pk/psx/product-and-services/data-services-vending
 | Source | What it gives | Cost | Key needed | Status | Notes |
 |---|---|---|---|---|---|
 | Made-up sample data | Fictional symbols and prices for development | Free | No | Use now | Never show as real market data |
+| Yahoo Finance (`.KA` symbols) | Delayed daily prices, not adjusted for every split | Free | No | In use for the demo | Unofficial, no licence for PSX data. Replace with a licensed source before commercial use |
 | PSX direct licence | End-of-day, historical and real-time data, announcements | Ask PSX | Ask PSX | Primary candidate | marketdatarequest@psx.com.pk; fees not published |
 | PSX-authorised vendor | Depends on vendor | Ask vendor | Ask vendor | Alternative candidate | Capital Stake, Mettis Global, Mach42, ORCA and Sarmaaya are listed as able to redistribute, subject to PSX approval for each client |
 | pypsx (PyPI, 2.9.1) | Historical and intraday data, WebSocket feed | Free key | Yes | Ask first | Proprietary; get written commercial terms and proof of PSX rights |
 | psxdata (PyPI, 1.2.0) | Historical prices, quotes, indices, sectors, fundamentals | Free | No | Only with PSX approval | MIT code licence; collects data from PSX's site |
 | pypsx-toolkit | Previously the primary choice | n/a | n/a | Dropped | Not found on PyPI on 28 December 2026 |
 | PSX website (psx.com.pk) | Market data pages, announcements | Free to view | No | Do not scrape | Commercial use needs PSX approval |
-| Business news RSS | Headlines | Free | No | Planned | Check each feed's terms; store headline and link only, not full articles |
+| Business news RSS | Headlines | Free | No | In use for the demo | Business Recorder, Dawn, Express Tribune. Check each feed's terms; store headline and link only, not full articles |
 
 ## Rules for this project
 

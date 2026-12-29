@@ -4,7 +4,7 @@
 
 # Stocks Research Hub
 
-**Real-Time Pakistan Stock Exchange Research, Algorithmic Signal Engine & Hallucination-Proof AI Assistant**
+**Pakistan Stock Exchange Research on Delayed Closing Prices, Algorithmic Signal Engine & Hallucination-Proof AI Assistant**
 
 [![MIT License](https://img.shields.io/badge/License-MIT-0b6b4f.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
@@ -26,8 +26,8 @@
 
 | Module | What It Does |
 |---|---|
-| **Live PSX Market Data** | Tracks **99+ major PSX / KSE-100 companies** across 10 sectors with 2-year OHLCV history, market breadth, sector momentum, and **60-second auto-refresh** (`Auto: ON/OFF`). |
-| **Algorithmic Buy / Sell / Hold Engine** | Scores every stock from **-100 to +100** across **Trend**, **Momentum**, **Valuation/Mean Reversion**, **Volume/Risk**, and **Live News Sentiment** — outputting **Strong Buy / Buy / Hold / Sell / Strong Sell** verdicts, confidence %, Stop-Loss, Target 1 & 2, Risk/Reward ratio, and full bullet-by-bullet reasoning. |
+| **Real PSX Market Data (delayed)** | Tracks about **100 major PSX companies** across 10 sectors with 2-year OHLCV history, market breadth and sector momentum. Prices are **delayed closing prices** from Yahoo Finance, not real-time quotes; the page shows the date of the newest close and checks for new prices every 60 seconds (`Auto: ON/OFF`). Splits are adjusted, and unexplained jumps are flagged. The index is an equal-weight average of the tracked stocks, not the KSE-100. |
+| **Algorithmic Buy / Sell / Hold Engine** | Scores every stock from **-100 to +100** across **Trend**, **Momentum**, **Valuation/Mean Reversion**, **Volume/Risk**, and **News Sentiment** — outputting **Strong Buy / Buy / Hold / Sell / Strong Sell** verdicts, confidence %, Stop-Loss, Target 1 & 2, Risk/Reward ratio, and full bullet-by-bullet reasoning. |
 | **Full Technical & ROI Analytics** | Computes **SMA 20/50/200**, **EMA 12/26**, **MACD & histogram**, **RSI (14)**, **Bollinger Bands (%B)**, **ATR (14)**, **30-day annualized volatility**, **volume ratio**, **20/60-day Support & Resistance**, **1D/1W/1M/3M/6M/1Y ROI**, **CAGR**, **Max Drawdown**, and **Sharpe Ratio**. |
 | **Live Pakistani Business News** | Aggregates live RSS headlines from **Business Recorder**, **Dawn Business**, and **Express Tribune Business** with clickable source links and instant rule-based or AI sentiment tagging. |
 | **Hallucination-Proof AI Assistant** | Supports **Gemini** and **Claude**. The AI writes placeholders (e.g. `{{rsi_14}}`) — a strict **number guard** rejects any invented digits, number words, or unverified claims, and injects exact values directly from SQLite. Includes a **local algorithmic fallback** when no API key is configured. |
@@ -68,7 +68,9 @@ Every stock is evaluated deterministically by [`app/analysis.py`](app/analysis.p
 2. **Momentum (±30 pts):** MACD histogram & fresh crossovers + Wilder's RSI (14) zone (oversold `<30`, healthy bullish `45–65`, overbought `>72`).
 3. **Mean Reversion & Valuation (±15 pts):** Bollinger Band `%B` position + P/E & Dividend Yield when available.
 4. **Volume & Risk-Adjusted ROI (±10 pts):** Volume surge confirmation (`>1.4×` 20-day avg), Sharpe ratio, and high-volatility caution penalty.
-5. **Live News Sentiment (±10 pts):** Net sentiment score aggregated from matched live headlines.
+5. **News Sentiment (±10 pts):** Net sentiment of headlines that name the company. General sector news is shown but does not change any company's score.
+
+Confidence % shows how far these five parts agree. It is not the probability of being right.
 
 | Score Range | Verdict |
 |---|---|
@@ -87,7 +89,8 @@ AI models can hallucinate financial numbers. Our guard ([`app/guard.py`](app/gua
 2. The AI must reference facts exclusively via placeholders like `{{rsi_14}}`.
 3. Code **rejects** any response containing raw digits, number words (`twenty`, `percent`, `doubled`), unknown placeholders, or banned advice phrases.
 4. Approved text has placeholders replaced with live database values and dates.
-5. You can try to break it yourself on any stock page in the **Guard Tester** box!
+5. The guard proves where each number came from. It cannot prove that the words around a number are a fair reading of it.
+6. You can try to break it yourself on any stock page in the **Guard Tester** box!
 
 ---
 
@@ -108,6 +111,8 @@ Psx Research Hub/
 │   ├── llm.py                # Unified Gemini / Claude structured output client
 │   ├── screener.py           # Neutral multi-rule stock screener
 │   ├── market.py             # Market overview, backtester & data integrity checks
+│   ├── rules_assistant.py    # Assistant answers from fixed rules, without AI
+│   ├── limits.py             # PSX daily price limit, used to spot splits and bad prices
 │   ├── auth.py               # Salted password hashing, sessions & rate limiter
 │   └── static/               # Zero-build vanilla HTML / CSS / ES-module JS frontend
 │       ├── index.html
@@ -118,7 +123,7 @@ Psx Research Hub/
 │       ├── research.js       # Screener, Compare, Strategy Test, Assistant
 │       └── mine.js           # Account, Watchlist, Saved Screens, Alerts
 ├── docs/screenshots/         # README screenshots
-├── tests/                    # 63 pytest unit & integration tests
+├── tests/                    # pytest unit, integration & regression tests (no network needed)
 ├── .env.example              # Optional AI API key template
 ├── vercel.json               # Vercel deployment configuration
 ├── requirements.txt
@@ -173,7 +178,7 @@ cd "d:\Psx Research Hub"
 uvicorn app.main:app --reload
 ```
 
-Open **http://127.0.0.1:8000** in your browser and click **Sync live** in the top bar to fetch live PSX prices & news. The app will then auto-refresh live quotes every 60 seconds (`Auto: ON`).
+Open **http://127.0.0.1:8000** in your browser and click **Sync live** in the top bar to fetch real (delayed) PSX prices & news. The app then checks for new prices every 60 seconds (`Auto: ON`).
 
 ### 5. Run the test suite
 ```bash
@@ -192,7 +197,9 @@ This repository includes [`vercel.json`](vercel.json) and [`api/index.py`](api/i
    - `GEMINI_API_KEY` (or `ANTHROPIC_API_KEY` + `LLM_PROVIDER=claude`)
 4. Click **Deploy**.
 
-> **Note on serverless storage:** When `VERCEL` is detected, SQLite writes automatically route to `/tmp/psx_data`. Because `/tmp` is ephemeral on serverless platforms, click **Sync live** after cold starts to pull fresh PSX quotes & news (for persistent production multi-user hosting, connect PostgreSQL).
+> **Note on serverless storage:** When `VERCEL` is detected, SQLite writes automatically route to `/tmp/psx_data`. Every server instance has its own temporary disk, so each one loads real prices by itself when it starts, and again after 12 hours. If the price source is down, the page says so and shows simulated data until it recovers.
+>
+> **Accounts do not last on Vercel.** Accounts, watchlists, saved screens and alerts are kept on that temporary disk: they can disappear at any time, and a visitor may be logged out when another instance answers. The site tells users this. Permanent accounts need a hosted database such as PostgreSQL. Rate limits are also counted per instance.
 
 ---
 
@@ -208,7 +215,7 @@ This repository includes [`vercel.json`](vercel.json) and [`api/index.py`](api/i
 | `GET` | `/api/stocks/{symbol}/summary` | Guarded AI (or template) stock summary |
 | `POST` | `/api/stocks/{symbol}/guard` | Test arbitrary text against the number & advice guard |
 | `POST` | `/api/live/sync` | Fetch full 2-year OHLCV history + live RSS news |
-| `POST` | `/api/live/quotes` | Fast parallel quote refresh for latest intraday bars |
+| `POST` | `/api/live/quotes` | Fetch the last five days only and update what changed (repeat calls within a minute are skipped) |
 | `GET` | `/api/news` | All synced headlines with sentiment & source URLs |
 | `POST` | `/api/news/tag-rules` | Instant rule-based sentiment tagging (no AI key needed) |
 | `POST` | `/api/screen` / `/api/screen/parse` | Rule-based & plain-English stock screening |

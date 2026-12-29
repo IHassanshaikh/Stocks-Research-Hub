@@ -41,7 +41,7 @@ Start the app, then open http://localhost:8000:
 | Watchlist, Saved screens, Alerts, Account | Need a login. Alerts show on the page; no emails are sent |
 | Learn, System status | Plain explanations; data counts and checks |
 
-**Limits:** all data is simulated. P/E and dividend rules cannot be strategy-tested, because only current earnings are stored. There is no password reset, and accounts live only on this computer.
+**Limits:** a new local copy starts with simulated data. After **Sync live**, and on the hosted site, prices are real PSX closes from Yahoo Finance, delayed. The page label always says which. P/E and dividend rules cannot be strategy-tested, because only current earnings are stored. There is no password reset, and accounts live only on this computer. On the hosted site they are temporary and can disappear at any time.
 
 ## 1. Pitch
 
@@ -77,7 +77,7 @@ Use made-up sample data, with **fictional company names and symbols**, so nobody
 - To show real data, first get permission from PSX (marketdatarequest@psx.com.pk), or use a dataset the organisers provide with permission.
 - Keep data loading in one file, so real data can replace the sample later.
 
-Tell the judges plainly that the data is simulated.
+Tell the judges plainly which data they are seeing: simulated, or delayed closing prices. Neither is real-time.
 
 ## 4. Stack
 
@@ -144,8 +144,8 @@ Have ready: saved AI summaries, a screen recording, and the app running locally.
 
 ## 9. Likely judge questions
 
-- **Is this financial advice?** It gives no buy or sell calls, and users set the rules. Before a public launch, a lawyer must confirm the SECP position.
-- **Is the data real?** No, it is simulated. Commercial use needs a PSX licence, and the design lets us swap in a licensed feed.
+- **Is this financial advice?** No. It shows rule-based Buy, Hold and Sell labels worked out from past prices, with the reasons and a disclaimer. Before a public launch, a lawyer must confirm the SECP position.
+- **Is the data real?** On the hosted site, yes: delayed PSX closing prices from Yahoo Finance. A new local copy starts with simulated data. Commercial use needs a PSX licence, and the design lets us swap in a licensed feed.
 - **Why not just ask a chatbot?** A chatbot can make up numbers. Ours cannot put a number on the page that is not in the database.
 - **How will it earn money?** Not decided. Prepare an answer before the pitch.
 
