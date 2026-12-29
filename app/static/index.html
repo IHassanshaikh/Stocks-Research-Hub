@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PSX Research Hub</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%230b3d2e'/><path d='M3 11l3-4 3 2 4-5' fill='none' stroke='%23fff' stroke-width='1.6'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<aside id="side">
+  <a class="brand" href="#/">PSX Research Hub</a>
+  <nav id="nav" aria-label="Sections"></nav>
+</aside>
+<div id="page">
+  <header>
+    <button id="menu" type="button" aria-expanded="false" aria-controls="side">Menu</button>
+    <form id="search" role="search"><input id="find" list="all-stocks" placeholder="Find a stock" aria-label="Find a stock" autocomplete="off"><datalist id="all-stocks"></datalist></form>
+    <span id="mode-tag" class="tag">Simulated data</span>
+    <button id="auto-live" type="button" aria-pressed="true" title="Auto-refresh live prices every 60s">Auto: ON</button>
+    <button id="sync-btn" type="button" title="Fetch full PSX history and live news">Sync live</button>
+    <a id="who" href="#/account">Log in</a>
+  </header>
+  <main id="main" tabindex="-1"></main>
+  <footer id="footer">Simulated data about fictional companies. For information and education only. Not financial advice.</footer>
+</div>
+<div id="toast" role="status"></div>
+<script src="app.js" type="module"></script>
+</body>
+</html>

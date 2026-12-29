@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+anthropic
+google-genai
+python-dotenv
+pytest
+httpx
+httpx2
