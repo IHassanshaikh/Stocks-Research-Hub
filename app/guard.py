@@ -10,10 +10,15 @@ import unicodedata
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
 NUMBER_WORDS = re.compile(
     r"\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|"
-    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|billions?|lakhs?|crores?|"
-    r"percent|per cent|half|halved|doubl(?:e|ed|ing)|tripl(?:e|ed|ing)|twice)\b", re.I)
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|billions?|trillions?|lakhs?|crores?|"
+    r"zero|dozens?|percent(?:age points?)?|per cent|half|halves|halved|halving|(?:a|one) (?:third|quarter|fifth|tenth) of|thirds|"
+    r"doubl(?:e|es|ed|ing)|tripl(?:e|es|ed|ing)|quadrupl(?:e|es|ed|ing)|quintupl(?:e|es|ed|ing)|twice|thrice|"
+    r"(?:two|three|four|five|six|seven|eight|nine|ten|hundred|many)fold)\b", re.I)
 ADVICE = re.compile(
-    r"\b(guaranteed?|risk[- ]free|sure profit|can'?t lose|price target|"
+    r"\b(guaranteed?|risk[- ]free|sure profit|can'?t lose|price target|target price|must[- ]buy|buy the dip|load up on|go (?:long|short)|"
+    r"(?:buy|sell|accumulate) (?:your|these|those|shares?|stocks?)|"
+    r"(?:should|must|recommend|advise) (?:\w+ly |you |investors |to )+(?:buy|sell|hold|accumulate)|"
+    r"(?:is|are) (?:going|set|bound|sure|certain) to (?:rise|fall|go up|go down|increase|decrease|drop|climb|rally|surge)|"
     r"(?:buy|sell) (?:now|this|it|the stock|today)|"
     r"(?:should|must|recommend(?:ed)?|time to|worth|strong|good|consider) (?:to )?(?:a )?(?:buy|sell|hold)(?:ing)?|"
     r"(?:price|stock|shares?) will (?:rise|fall|go|increase|decrease|drop|climb))\b", re.I)
@@ -27,14 +32,17 @@ _MEASURE_NAMES = re.compile(r"\b(20|30|50|200)[- ]day (?=(simple |moving |averag
 
 def check(text, facts):
     """Return a list of problems. An empty list means the text is safe to show."""
+    # Look at what a reader sees: hidden characters and look-alike forms must not split or disguise a word.
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
     text = _MEASURE_NAMES.sub("named ", text)
     problems = [f"Unknown fact: {key}" for key in PLACEHOLDER.findall(text) if key not in facts]
     rest = PLACEHOLDER.sub(" ", text)
     digits = re.findall(r"\d[\d.,]*%?", rest)
     digits += [c for c in rest if unicodedata.category(c) in ("No", "Nl")]
     problems += [f"Invented number: {d.rstrip('.,')}" for d in digits]
-    problems += [f"Number written as a word: {m.group(0)}" for m in NUMBER_WORDS.finditer(rest)]
-    problems += [f"Advice or prediction: {m.group(0)}" for m in ADVICE.finditer(rest)]
+    plain = unicodedata.normalize("NFKC", rest)
+    problems += [f"Number written as a word: {m.group(0)}" for m in NUMBER_WORDS.finditer(plain)]
+    problems += [f"Advice or prediction: {m.group(0)}" for m in ADVICE.finditer(plain)]
     if "{" in rest or "}" in rest:
         problems.append("Broken placeholder")
     return list(dict.fromkeys(problems))
