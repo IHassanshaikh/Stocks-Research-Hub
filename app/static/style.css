@@ -119,3 +119,5 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--action); }
   body { display: block; } #menu { display: block; } header { padding: 10px 14px; gap: 8px; flex-wrap: wrap; } #search { order: 5; flex-basis: 100%; max-width: none; } main { padding: 16px 14px; } footer { padding-inline: 14px; }
   #side { display: none; position: static; height: auto; } #side.open { display: block; } h1 { font-size: 23px; } #who { max-width: 45vw; }
 }
+#notice { margin: 12px 24px 0; } #notice[hidden] { display: none; }
+@media (max-width: 760px) { #notice { margin: 10px 14px 0; } }

@@ -1,11 +1,11 @@
 // Dashboard, stock directory, stock page, news, learn and system status.
-import { act, api, card, col, el, errorNote, filled, head, lineChart, metric, niceDate, num, scoreBar, signed, state, stockLink, syncLive, table, toast, verdictBadge, watchButton, wide } from "./core.js";
+import { act, api, card, col, el, errorNote, fetchedAt, filled, head, lineChart, metric, niceDate, num, scoreBar, signed, state, stockLink, syncLive, table, toast, verdictBadge, watchButton, wide } from "./core.js";
 
 const newsItem = (n, withName = true) => el("li", {},
   n.url ? el("a", { className: "news-link", href: n.url, target: "_blank", rel: "noopener noreferrer" }, n.headline) : n.headline,
   el("div", { className: "small row" },
-    withName && el("a", { href: "#/stock/" + n.symbol }, n.symbol), `${niceDate(n.published_at)} · ${n.source}`,
-    n.sentiment && el("span", { className: n.sentiment === "positive" ? "up" : n.sentiment === "negative" ? "down" : "" }, `${n.sentiment[0].toUpperCase()}${n.sentiment.slice(1)}${n.reason && ": " + n.reason}`)));
+    withName && (n.symbol ? el("a", { href: "#/stock/" + n.symbol }, n.symbol) : `${n.sector} sector`), `${niceDate(n.published_at)} · ${n.source}`,
+    n.sentiment && el("span", { className: n.sentiment === "positive" ? "up" : n.sentiment === "negative" ? "down" : "" }, `${n.sentiment[0].toUpperCase()}${n.sentiment.slice(1)}${n.reason && ": " + n.reason} (${n.tagged_by === "ai" ? "AI" : "keywords"})`)));
 
 export async function signalsPage() {
   const d = await api("/signals");
@@ -47,7 +47,7 @@ export async function signalsPage() {
   draw();
 
   return [
-    head("Buy / Sell Signals", `Composite algorithmic scoring (Trend + Momentum + Valuation + Volume/Risk + Live News) as of ${niceDate(d.as_of)}. Source: ${d.source}.`,
+    head("Buy / Sell Signals", `Composite algorithmic scoring (Trend + Momentum + Valuation + Volume/Risk + News) as of ${niceDate(d.as_of)}. Source: ${d.source}. These are results of fixed rules on past prices, not advice.`,
       el("button", { type: "button", className: "primary", onclick: () => syncLive(() => { location.hash = "#/signals"; location.reload(); }) }, "Sync live data")),
     el("div", { className: "kpis" },
       el("div", { className: "kpi" }, el("div", { className: "label" }, "Strong Buy"), el("div", { className: "val up" }, String(d.summary["Strong Buy"] || 0))),
@@ -58,31 +58,33 @@ export async function signalsPage() {
     ),
     el("div", { className: "row", style: "margin-bottom:12px" }, buttons, find, sector),
     out,
+    el("p", { className: "small" }, "Confidence shows how far the five parts of the score agree. It is not the chance of being right. Target and stop levels assume you own the share."),
   ];
 }
 
 export async function dashboard() {
   const [d, sig, watch] = await Promise.all([api("/overview"), api("/signals"), state.user ? api("/watchlist") : null]);
   const movers = (rows) => table([{ ...col.name }, col.close, col.pct("return_1d", "1 day")], rows, { sort: 2, down: rows[0]?.return_1d > 0 });
-  const most = Math.max(...d.sectors.map((s) => Math.abs(s.return_1m)), 1);
+  const sectors = d.sectors.filter((s) => s.return_1m != null);
+  const most = Math.max(...sectors.map((s) => Math.abs(s.return_1m)), 1);
   const topBuys = sig.signals.slice(0, 5);
   const topSells = [...sig.signals].sort((a, b) => a.score - b.score).slice(0, 5);
   const sigCols = [col.name, { label: "Signal", get: (r) => r.score, show: (r) => verdictBadge(r.verdict) }, { label: "Score", get: (r) => r.score, show: (r) => scoreBar(r.score), num: true }, { label: "1M ROI", get: (r) => r.roi["1m"], show: (r) => signed(r.roi["1m"]), num: true }];
   return [
-    head("Market dashboard", `${d.mode === "live" ? "Live PSX market data" : "Simulated data"} as of ${niceDate(d.as_of)} (${d.source}).`),
+    head("Market dashboard", d.mode === "live" ? `PSX prices at the close on ${niceDate(d.as_of)}, last fetched ${fetchedAt()}. Source: Yahoo Finance, delayed.` : `Simulated data about fictional companies, as of ${niceDate(d.as_of)}.`),
     el("div", { className: "cols" },
       wide(8, lineChart("Market index (tracked stocks, equal weight)", d.history, [["level", "Index", "--s1"]], { height: 240 })),
       el("div", { className: "w4 stack" },
         card("Index", el("div", { className: "big" }, num(d.level)), el("p", { style: "margin:0" }, signed(d.change), " on the day")),
-        card("Market breadth", el("p", {}, el("strong", { className: "up" }, `${d.rising} rising`), " · ", el("strong", { className: "down" }, `${d.falling} falling`), ` · ${d.total - d.rising - d.falling} unchanged`),
+        card("Market breadth", el("p", {}, el("strong", { className: "up" }, `${d.rising} rising`), " · ", el("strong", { className: "down" }, `${d.falling} falling`), ` · ${d.unchanged} unchanged${d.not_traded ? ` · ${d.not_traded} not traded` : ""}`),
           el("p", { style: "margin:0" }, `${d.above_200} of ${d.with_200} are above their 200-day average.`)),
         card("Start here", el("div", { className: "row" }, el("a", { className: "button", href: "#/signals" }, "Buy/Sell signals"), el("a", { className: "button", href: "#/screener" }, "Screen stocks"), el("a", { className: "button", href: "#/assistant" }, "Ask assistant"))))),
     el("div", { className: "cols" },
       wide(6, card("Top Buy / Bullish signals", table(sigCols, topBuys, { sort: 2, down: true }), el("p", { style: "margin:8px 0 0" }, el("a", { href: "#/signals" }, "View all signals")))),
       wide(6, card("Top Sell / Caution signals", table(sigCols, topSells, { sort: 2, down: false }), el("p", { style: "margin:8px 0 0" }, el("a", { href: "#/signals" }, "View all signals"))))),
-    el("div", { className: "cols" }, wide(6, card("Biggest gains today", movers(d.gainers))), wide(6, card("Biggest falls today", movers(d.losers)))),
+    el("div", { className: "cols" }, wide(6, card("Biggest gains on the day", movers(d.gainers))), wide(6, card("Biggest falls on the day", movers(d.losers)))),
     el("div", { className: "cols" },
-      wide(5, card("Sectors, average 1-month return", el("div", { className: "bars" }, d.sectors.map((s) => [el("a", { href: "#/stocks/" + s.sector }, s.sector),
+      wide(5, card("Sectors, average 1-month return", el("div", { className: "bars" }, sectors.map((s) => [el("a", { href: "#/stocks/" + s.sector }, s.sector),
         el("div", { className: "bar" }, el("i", { className: s.return_1m > 0 ? "pos" : "neg", style: `width:${(Math.abs(s.return_1m) / most) * 50}%` })), el("div", { className: "num" }, signed(s.return_1m))])))),
       wide(7, card("Latest headlines", el("ul", { className: "news" }, d.news.map((n) => newsItem(n))), el("a", { href: "#/news" }, "All news")))),
     card("Your watchlist", watch?.length ? table([col.name, col.close, col.pct("return_1d", "1 day"), col.pct("return_1m", "1 month")], watch)
@@ -122,17 +124,18 @@ export async function stockPage(symbol, live) {
       el("div", {}, el("dt", {}, "Target 2"), el("dd", {}, `Rs ${num(a.levels.target_2)}`)),
       el("div", {}, el("dt", {}, "Risk / Reward"), el("dd", {}, `${a.levels.risk_reward}x`)),
       el("div", {}, el("dt", {}, "Sharpe Ratio"), el("dd", {}, num(a.roi.sharpe))),
-      el("div", {}, el("dt", {}, "Max Drawdown"), el("dd", { className: "down" }, num(a.roi.max_drawdown, "%"))),
+      el("div", {}, el("dt", {}, "Max Drawdown (1Y)"), el("dd", { className: "down" }, num(a.roi.max_drawdown, "%"))),
       el("div", {}, el("dt", {}, "MACD Hist."), el("dd", {}, a.indicators.macd_hist != null ? (a.indicators.macd_hist > 0 ? "+" : "") + a.indicators.macd_hist.toFixed(2) : "n/a")),
       el("div", {}, el("dt", {}, "Bollinger %B"), el("dd", {}, a.indicators.bb_pct != null ? a.indicators.bb_pct + "%" : "n/a")),
     ),
+    a.price_jumps.length > 0 && el("div", { className: "note" }, `The price moved ${a.price_jumps.map((j) => `${j.pct > 0 ? "+" : ""}${j.pct}% on ${niceDate(j.date)}`).join(", ")}. That is more than PSX allows in a day's trading, so it is probably a bonus or rights issue, or a fault in the source. Returns and averages across that date can mislead.`),
     el("h3", {}, "ROI Breakdown"),
     el("div", { className: "row", style: "margin-bottom:10px" },
-      [["1D", a.roi["1d"]], ["1W", a.roi["1w"]], ["1M", a.roi["1m"]], ["3M", a.roi["3m"]], ["6M", a.roi["6m"]], ["1Y", a.roi["1y"]], ["Ann.", a.roi.annualized]].map(([l, v]) =>
+      [["1D", a.roi["1d"]], ["1W", a.roi["1w"]], ["1M", a.roi["1m"]], ["3M", a.roi["3m"]], ["6M", a.roi["6m"]], ["1Y", a.roi["1y"]], ["Per year", a.roi.annualized]].map(([l, v]) =>
         el("span", { className: "tag" }, el("span", { className: "small" }, l + " "), signed(v)))),
     el("h3", {}, "Reasoning"),
     el("ul", { className: "reason-list" }, a.reasons.map((r) => el("li", {}, el("span", { className: "impact " + r.impact }, r.impact), el("span", {}, el("strong", {}, r.factor + ": "), r.text)))),
-    el("p", { className: "small", style: "margin:10px 0 0" }, "Rule-based quantitative signal combining trend, momentum, valuation, volume/risk, and live news sentiment. Not licensed financial advice."));
+    el("p", { className: "small", style: "margin:10px 0 0" }, "Rule-based quantitative signal combining trend, momentum, valuation, volume/risk, and news sentiment. Confidence is how far those parts agree, not the chance of being right. Target and stop levels assume you own the share. The Sharpe ratio assumes a safe rate of 12% a year. Not licensed financial advice."));
   return [
     head(s.name, `${s.symbol} · ${s.sector} · ${s.facts.close.shown} at close, ${niceDate(s.as_of)}`, watchButton(s.symbol),
       el("a", { className: "button", href: "#/compare/" + [s.symbol, ...s.peers.slice(0, 1).map((p) => p.symbol)].join(",") }, "Compare"), el("a", { className: "button", href: "#/alerts/" + s.symbol }, "Set alert")),
@@ -170,7 +173,7 @@ function guardCard(stock) {
   const example = (label, value) => el("button", { type: "button", onclick: () => { text.value = value; check(); } }, label);
   return el("form", { className: "card", onsubmit: check }, el("h2", {}, "Try to get a made-up number past the guard"),
     el("p", { className: "muted" }, "Every AI text goes through this check. The AI can only point to a stored value, such as {{rsi_14}}."), text,
-    el("div", { className: "row", style: "margin-top:8px" }, el("button", { className: "primary" }, "Check text"), example("Honest example", "Momentum is strong ({{rsi_14}})."), example("Sneaky example", "Profit nearly doubled, so you should buy.")), output);
+    el("div", { className: "row", style: "margin-top:8px" }, el("button", { className: "primary" }, "Check text"), example("Honest example", "Recent gains and losses are compared by the RSI ({{rsi_14}})."), example("Sneaky example", "Profit nearly doubled, so you should buy.")), output);
 }
 
 export async function newsPage() {
@@ -194,14 +197,16 @@ export async function newsPage() {
   }) });
   const out = el("section", { className: "card" });
   const draw = () => {
-    const left = items.filter((n) => !n.sentiment).length;
+    const left = items.filter((n) => !n.sentiment).length, noAi = items.filter((n) => n.tagged_by !== "ai").length;
     tagRules.textContent = `Auto-tag ${left} (instant)`; tagRules.hidden = !left;
-    tag.textContent = `Tag ${left} with AI`; tag.hidden = !left;
+    tag.textContent = `Tag ${noAi} with AI`; tag.hidden = !noAi;
     const hits = items.filter((n) => (!sector.value || n.sector === sector.value) && (!mood.value || (n.sentiment ?? "none") === mood.value) && (n.headline.toLowerCase().includes(find.value.trim().toLowerCase())));
     out.replaceChildren(el("h2", {}, `${hits.length} headlines`), hits.length ? el("ul", { className: "news" }, hits.map((n) => newsItem(n))) : el("p", {}, "Nothing matches these filters."));
   };
   draw();
-  return [head("Live News", "Latest Pakistani business headlines from Business Recorder, Dawn & Express Tribune (click to open source).", tagRules, tag), el("div", { className: "row", style: "margin-bottom:12px" }, find, sector, mood), out];
+  const real = state.meta.mode === "live", feeds = [...new Set(items.map((n) => n.source))];
+  return [head(real ? "Latest News" : "News", !real ? "Made-up headlines about fictional companies. Press Sync live for real news."
+    : items.length ? `Business headlines from ${feeds.join(", ")}, fetched ${fetchedAt()}. Select one to open its source.` : "No business headlines could be fetched. Press Sync live to try again.", tagRules, tag), el("div", { className: "row", style: "margin-bottom:12px" }, find, sector, mood), out];
 }
 
 const LESSONS = [
@@ -223,6 +228,12 @@ export async function statusPage() {
   const d = await api("/status");
   return [
     head("System status", `Data: ${d.source}, as of ${niceDate(d.as_of)}.`),
+    d.mode === "live" && card("Price source", el("ul", { className: "points" },
+      el("li", {}, `Prices were last fetched ${fetchedAt()}. The newest close is ${niceDate(d.as_of)}${d.days_behind ? `, ${d.days_behind} weekday${d.days_behind === 1 ? "" : "s"} behind` : ""}. These are not real-time quotes.`),
+      d.split_adjusted.length > 0 && el("li", {}, `Older prices were rescaled for share splits: ${d.split_adjusted.join(", ")}.`),
+      d.not_updated.length > 0 && el("li", {}, `The source did not answer for: ${d.not_updated.join(", ")}.`),
+      d.news_errors.length > 0 && el("li", {}, `News feeds that failed: ${d.news_errors.join("; ")}.`))),
+    d.storage === "temporary" && card("Accounts on this site", el("p", { style: "margin:0" }, "This hosted copy has no permanent storage. Accounts, watchlists, saved screens and alerts can disappear at any time.")),
     el("div", { className: "cols" },
       wide(6, card("What is stored", el("table", {}, el("tbody", {}, Object.entries(d.counts).map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { className: "num" }, v.toLocaleString("en-US")))))))),
       wide(6, card("Data checks", el("table", {}, el("tbody", {}, d.checks.map((c) => el("tr", {}, el("td", {}, c.name), el("td", { className: "num " + (c.problems ? "down" : "up") }, c.problems ? `${c.problems} problems` : "Passed"))))))),

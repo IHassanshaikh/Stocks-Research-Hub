@@ -1,5 +1,5 @@
 // Navigation and start-up.
-import { api, el, errorNote, refreshQuotes, state, syncLive, updateModeTag } from "./core.js";
+import { api, el, errorNote, loadBasics, refreshQuotes, state, syncLive } from "./core.js";
 import * as market from "./market.js";
 import * as mine from "./mine.js";
 import * as research from "./research.js";
@@ -20,13 +20,17 @@ let visit = 0;
 
 async function show() {
   const here = ++visit, live = () => here === visit;
+  state.touched = false;
   const [name, part = ""] = location.hash.replace(/^#\/?/, "").split("/");
   document.querySelectorAll("#nav a").forEach((a) => (a.dataset.page === (name === "stock" ? "stocks" : name) ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   const waiting = setTimeout(() => live() && main.replaceChildren(el("p", { className: "muted" }, "Loading…")), 250);
   let content;
   try {
+    document.title = "PSX Research Hub";
     if (!PAGES[name]) throw new Error("That page does not exist. Choose one from the menu.");
-    content = await PAGES[name](decodeURIComponent(part), live);
+    let detail;
+    try { detail = decodeURIComponent(part); } catch { throw new Error("That address is not valid. Choose a page from the menu."); }
+    content = await PAGES[name](detail, live);
   } catch (error) { console.error(error); content = [errorNote(error), el("button", { type: "button", onclick: show }, "Try again")]; }
   clearTimeout(waiting);
   if (live()) main.replaceChildren(...content.flat(2).filter(Boolean));
@@ -49,6 +53,14 @@ function search() {
 }
 
 document.getElementById("sync-btn").addEventListener("click", () => syncLive(show));
+// Once someone filters, sorts or types on a page, new prices must not wipe that out.
+for (const type of ["input", "click"]) main.addEventListener(type, () => { state.touched = true; });
+function newPrices() {
+  if (!state.touched) return show();
+  const notice = document.getElementById("notice");
+  notice.replaceChildren("New prices are in. ", el("button", { type: "button", onclick: () => { notice.hidden = true; show(); } }, "Show them"));
+  notice.hidden = false;
+}
 const autoBtn = document.getElementById("auto-live");
 let autoLive = true;
 const AUTO_INTERVAL_MS = 60_000;
@@ -61,12 +73,10 @@ setInterval(() => {
   if (!autoLive || document.hidden || state.meta?.mode !== "live") return;
   const page = location.hash.replace(/^#\/?/, "").split("/")[0];
   const quietRefresh = ["", "signals", "stocks", "stock", "watchlist", "alerts"].includes(page);
-  refreshQuotes(quietRefresh ? show : null);
+  refreshQuotes(quietRefresh ? newPrices : null);
 }, AUTO_INTERVAL_MS);
 
 try {
-  [state.meta, state.stocks] = await Promise.all([api("/meta"), api("/stocks"), mine.loadUser()]);
-  document.getElementById("all-stocks").append(...state.stocks.map((s) => el("option", { value: `${s.name} (${s.symbol})` })));
-  updateModeTag();
+  await Promise.all([loadBasics(), mine.loadUser()]);
   await show();
 } catch (error) { main.replaceChildren(errorNote(error), el("button", { type: "button", onclick: () => location.reload() }, "Try again")); }

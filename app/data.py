@@ -6,6 +6,7 @@ replace `companies()`, `price_rows()` and `headlines()`; nothing else reads raw 
 Two files: app.db holds market data and can be rebuilt at any time. state.db holds
 accounts, saved items and AI results, and is never rebuilt.
 """
+import json
 import math
 import os
 import random
@@ -17,11 +18,12 @@ from .indicators import compute_all
 
 _BASE_DATA = Path("/tmp/psx_data") if os.environ.get("VERCEL") else Path(__file__).resolve().parent.parent / "data"
 DB_PATH = _BASE_DATA / "app.db"
-DATA_VERSION = 2  # raise this after changing the data or its tables, to rebuild app.db
+DATA_VERSION = 3  # raise this after changing the data or its tables, to rebuild app.db
 AS_OF = date(2026, 12, 24)
 HISTORY_DAYS = 520
 FUNDAMENTALS_DATE = date(2026, 9, 30)
 SOURCE = "Simulated data"
+RULES_MODEL = "rules-lexicon"  # marks headline tags made by keywords, not by AI
 
 # symbol, name, sector, start price, yearly drift, yearly volatility, EPS, dividend, days listed
 _COMPANIES = [
@@ -104,8 +106,9 @@ CREATE TABLE prices_daily (symbol TEXT REFERENCES companies(symbol), trade_date 
 CREATE TABLE indicators_daily (symbol TEXT REFERENCES companies(symbol), trade_date TEXT,
   {", ".join(name + " REAL" for name in INDICATORS)}, PRIMARY KEY (symbol, trade_date));
 CREATE TABLE market_daily (trade_date TEXT PRIMARY KEY, level REAL, rising INTEGER, falling INTEGER);
-CREATE TABLE news_items (id INTEGER PRIMARY KEY, symbol TEXT REFERENCES companies(symbol),
-  published_at TEXT NOT NULL, headline TEXT NOT NULL, source TEXT NOT NULL);
+CREATE TABLE news_items (id INTEGER PRIMARY KEY, symbol TEXT REFERENCES companies(symbol), -- empty for sector news
+  published_at TEXT NOT NULL, headline TEXT NOT NULL, source TEXT NOT NULL, url TEXT, sector TEXT);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); -- where this data came from; see read_meta()
 """
 
 STATE_SCHEMA = """
@@ -199,6 +202,22 @@ def build(path=DB_PATH):
     os.replace(tmp, path)
 
 
+def simulated_meta():
+    return {"mode": "simulated", "source": SOURCE, "last_synced": None, "as_of": AS_OF.isoformat(),
+            "stocks_fetched": 0, "stocks_failed": [], "news_fetched": 0, "news_errors": []}
+
+
+def read_meta(db):
+    """What the prices in this database are. Kept in the same file as the prices,
+    so simulated prices can never be labelled as real ones."""
+    row = db.execute("SELECT value FROM meta WHERE key = 'live'").fetchone()
+    return json.loads(row[0]) if row else simulated_meta()
+
+
+def write_meta(db, meta):
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('live', ?)", (json.dumps(meta),))
+
+
 def state_path():
     return Path(DB_PATH).with_name("state.db")
 
@@ -213,6 +232,13 @@ def connect():
     return db
 
 
+def prepare_state():
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    db = connect()
+    db.executescript(STATE_SCHEMA)
+    db.close()
+
+
 def prepare():
     """Create or update both files. Call once at startup, before connect()."""
     old_outputs = []
@@ -220,13 +246,14 @@ def prepare():
     if Path(DB_PATH).exists():
         old = sqlite3.connect(DB_PATH)
         version = old.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:  # the first release kept AI results in app.db
+        if version == 0 and old.execute("SELECT 1 FROM sqlite_master WHERE name = 'ai_outputs'").fetchone():
+            # the first release kept AI results in app.db
             old_outputs = old.execute("SELECT * FROM ai_outputs").fetchall()
         old.close()
     if version != DATA_VERSION:
         build(DB_PATH)
+    prepare_state()
     db = connect()
-    db.executescript(STATE_SCHEMA)
     db.executemany("INSERT OR IGNORE INTO state.ai_outputs VALUES (?,?,?,?,?,?)", old_outputs)
     db.commit()
     db.close()
@@ -258,14 +285,14 @@ def latest(db, symbol=None):
 
 
 def news(db, symbol=None):
-    """Newest first. `sentiment` is set only when the AI has tagged the headline."""
-    cols = {r[1] for r in db.execute("PRAGMA table_info(news_items)")}
-    url_col = "n.url" if "url" in cols else "NULL AS url"
+    """Newest first. `tagged_by` says whether the AI or the keyword rules set `sentiment`.
+    `symbol` is empty for news about a whole sector."""
     where = "WHERE n.symbol = ?" if symbol else ""
     return [dict(r) for r in db.execute(
-        f"""SELECT n.symbol, c.name, c.sector, n.published_at, n.headline, n.source, {url_col}, t.sentiment, t.reason
-            FROM news_items n JOIN companies c ON c.symbol = n.symbol
-            LEFT JOIN news_tags t ON t.symbol = n.symbol AND t.headline = n.headline
+        f"""SELECT n.symbol, c.name, COALESCE(c.sector, n.sector) AS sector, n.published_at, n.headline, n.source, n.url,
+                   t.sentiment, t.reason, CASE WHEN t.model = '{RULES_MODEL}' THEN 'rules' WHEN t.model IS NOT NULL THEN 'ai' END AS tagged_by
+            FROM news_items n LEFT JOIN companies c ON c.symbol = n.symbol
+            LEFT JOIN news_tags t ON t.symbol = COALESCE(n.symbol, '') AND t.headline = n.headline
             {where} ORDER BY n.published_at DESC, n.symbol""", (symbol,) if symbol else ())]
 
 

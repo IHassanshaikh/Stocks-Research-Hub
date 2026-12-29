@@ -1,6 +1,7 @@
 """Email and password accounts with server-side sessions."""
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -21,12 +22,28 @@ class Limiter:
         self.limit, self.seconds, self.message, self.calls = limit, seconds, message, defaultdict(deque)
 
     def check(self, key):
-        now, calls = time.monotonic(), self.calls[key]
+        now = time.monotonic()
+        if len(self.calls) > 5000:  # forget visitors whose calls have all expired
+            for old in [k for k, v in self.calls.items() if not v or now - v[-1] > self.seconds]:
+                del self.calls[old]
+        calls = self.calls[key]
         while calls and now - calls[0] > self.seconds:
             calls.popleft()
         if len(calls) >= self.limit:
             raise HTTPException(429, self.message)
         calls.append(now)
+
+
+def client_key(request: Request):
+    """The visitor's address. Behind Vercel every request comes from its proxy, which sets x-real-ip itself.
+    Elsewhere that header could be made up by the visitor, so it is ignored."""
+    if os.environ.get("VERCEL") and request.headers.get("x-real-ip"):
+        return request.headers["x-real-ip"]
+    return request.client.host if request.client else ""
+
+
+def is_https(request: Request):
+    return request.url.scheme == "https" or bool(os.environ.get("VERCEL"))
 
 
 login_limit = Limiter(8, 60, "Too many attempts. Wait a minute and try again.")

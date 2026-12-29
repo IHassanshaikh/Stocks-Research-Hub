@@ -1,18 +1,19 @@
-"""Live PSX market data & Pakistan business news aggregator.
+"""Real PSX prices and Pakistani business news.
 
-Pulls real PSX stock OHLCV history (Yahoo Finance .KA tickers) and live business
-RSS headlines (Business Recorder, Dawn Business, Express Tribune Business).
-Keeps all external fetching behind this single module so data providers can be
-swapped easily (e.g. for a licensed PSX feed).
+Prices come from Yahoo Finance (.KA tickers). They are delayed: in practice each day's
+close appears some time after the market shuts, so nothing here is a real-time quote.
+Headlines come from public RSS feeds. All outside fetching stays in this module, so the
+source can be swapped (for example, for a licensed PSX feed).
 """
-import json
 import logging
 import os
 import re
 import sqlite3
+import threading
+import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as Timeout, as_completed
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -20,11 +21,21 @@ import httpx
 
 from . import analysis, data
 from .indicators import compute_all
+from .limits import DAY_LIMIT, beyond_limit
 
 log = logging.getLogger("psx.live")
 
-META_PATH = (Path("/tmp/psx_data") if os.environ.get("VERCEL") else Path(__file__).resolve().parent.parent / "data") / "live_meta.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+SOURCE = "PSX prices from Yahoo Finance (delayed)"
+PKT = timezone(timedelta(hours=5))  # Pakistan has no daylight saving time
+FETCH_SECONDS = 25  # give up on slow symbols after this long
+FULL_SYNC_HOURS = 12  # after this, a refresh fetches the whole history again
+HOSTED = bool(os.environ.get("VERCEL"))  # each server instance there starts with an empty temporary disk
+
+
+class SyncFailed(Exception):
+    """No prices could be fetched. The message is safe to show to users."""
+
 
 # Major real PSX / KSE-100 stocks mapped to sectors matching screener.SECTORS
 # (symbol, name, sector, eps_estimate_or_none, dividend_estimate_or_none, search_keywords)
@@ -43,7 +54,7 @@ PSX_COMPANIES = [
     ("ATRL", "Attock Refinery Ltd", "Energy", None, None, ["atrl", "attock refinery"]),
     ("PRL", "Pakistan Refinery Ltd", "Energy", None, None, ["prl", "pakistan refinery"]),
     ("NRL", "National Refinery Ltd", "Energy", None, None, ["nrl", "national refinery"]),
-    ("KEL", "K-Electric Ltd", "Energy", None, None, ["k-electric", "kel", "ke"]),
+    ("KEL", "K-Electric Ltd", "Energy", None, None, ["k-electric", "kel"]),
     ("NCPL", "Nishat Chunian Power", "Energy", None, None, ["ncpl", "nishat chunian power"]),
     ("NPL", "Nishat Power Ltd", "Energy", None, None, ["npl", "nishat power"]),
     ("CNERGY", "Cnergyico PK Ltd", "Energy", None, None, ["cnergy", "cnergyico", "byco"]),
@@ -82,12 +93,12 @@ PSX_COMPANIES = [
     # Fertilizer & Chemicals
     ("FFC", "Fauji Fertilizer Co", "Fertilizer", None, None, ["ffc", "fauji fertilizer"]),
     ("EFERT", "Engro Fertilizers Ltd", "Fertilizer", None, None, ["efert", "engro fertilizer"]),
-    ("ENGRO", "Engro Corporation Ltd", "Fertilizer", None, None, ["engro", "engroh"]),
+    ("ENGROH", "Engro Holdings Ltd", "Fertilizer", None, None, ["engro holdings", "engro corporation", "engro corp"]),
     ("FATIMA", "Fatima Fertilizer Co", "Fertilizer", None, None, ["fatima", "fatima fertilizer"]),
     ("EPCL", "Engro Polymer & Chem", "Fertilizer", None, None, ["epcl", "engro polymer"]),
-    ("LOTCHEM", "Lotte Chemical Pak", "Fertilizer", None, None, ["lotchem", "lotte chemical"]),
+    ("LOTCHEM", "Noventra (was Lotte Chemical)", "Fertilizer", None, None, ["lotchem", "lotte chemical", "noventra"]),
     ("DOL", "Descon Oxychem Ltd", "Fertilizer", None, None, ["dol", "descon oxychem"]),
-    ("ICI", "Lucky Core Industries", "Fertilizer", None, None, ["lucky core", "ici pakistan"]),
+    ("LCI", "Lucky Core Industries", "Fertilizer", None, None, ["lucky core", "ici pakistan"]),
     ("ARPL", "Archroma Pakistan", "Fertilizer", None, None, ["arpl", "archroma"]),
     # Technology & Telecom
     ("SYS", "Systems Limited", "Technology", None, None, ["systems ltd", "systems limited"]),
@@ -141,7 +152,8 @@ PSX_COMPANIES = [
     ("JGICL", "Jubilee General Ins", "Insurance", None, None, ["jubilee general"]),
     ("EFUG", "EFU General Insurance", "Insurance", None, None, ["efu general"]),
     ("EFUL", "EFU Life Assurance", "Insurance", None, None, ["efu life"]),
-    ("PKGI", "Pakistan Reinsurance", "Insurance", None, None, ["pakri", "pakistan reinsurance"]),
+    ("PAKRI", "Pakistan Reinsurance", "Insurance", None, None, ["pakri", "pakistan reinsurance"]),
+    ("PKGI", "Pakistan General Insurance", "Insurance", None, None, ["pkgi", "pakistan general insurance"]),
 ]
 # Deduplicate by symbol preserving order
 _seen_syms = set()
@@ -158,325 +170,429 @@ _SECTOR_KEYWORDS = {
     "Banking": r"\b(bank|banks|banking|sbp|state bank|policy rate|interest rate|deposit|lending|kibor|remittance)\b",
     "Cement": r"\b(cement|clinker|construction|dispatches|coal price)\b",
     "Fertilizer": r"\b(fertilizer|urea|dap|agri|agriculture|engro|ffc)\b",
-    "Technology": r"\b(it export|software|tech|telecom|digital|fintech|startup|ai)\b",
-    "Automobile": r"\b(auto|car|vehicle|motorcycle|ev|toyota|honda|suzuki|sazgar|indus motor)\b",
-    "Pharma": r"\b(pharma|medicine|drug|healthcare|drap)\b",
+    "Technology": r"\b(it export|software|tech|telecom|digital|fintech|startups?)\b",
+    "Automobile": r"\b(auto|car|vehicle|motorcycle|toyota|honda|suzuki|sazgar|indus motor)\b",
+    "Pharma": r"\b(pharma\w*|medicines?|healthcare|drap)\b",
     "Food": r"\b(food|sugar|dairy|wheat|flour|rice|beverage|fmcg)\b",
-    "Textile": r"\b(textile|cotton|apparel|garment|export|yarn)\b",
-    "Insurance": r"\b(insurance|takaful|claim|policyholder)\b",
+    "Textile": r"\b(textiles?|cotton|apparel|garments?|yarn)\b",
+    "Insurance": r"\b(insurance|insurers?|takaful|policyholders?)\b",
 }
 
 
+# ---------- cleaning ----------
+
+SPLIT_RATIOS = (2, 2.5, 3, 4, 5, 10)
+
+
+def _split_scale(before, after):
+    """1/5 when a price fell to a fifth, 5 when it rose fivefold, otherwise 1.
+
+    Trading cannot move a price that far in a day, so such a step is a share split, or the
+    source mixing prices from before and after one."""
+    if not beyond_limit(before, after):
+        return 1
+    ratio = after / before
+    for k in SPLIT_RATIOS:
+        if abs(ratio * k - 1) <= DAY_LIMIT:
+            return 1 / k
+        if abs(ratio / k - 1) <= DAY_LIMIT:
+            return k
+    return 1
+
+
+def adjust_splits(rows):
+    """Put every bar on the same scale as the newest one. Returns (rows, bars changed).
+
+    Steps that do not match a split ratio, such as a bonus or rights issue, are left as they are."""
+    out, scale, changed = [], 1.0, 0
+    for i in range(len(rows) - 1, -1, -1):
+        symbol, day, o, h, l, c, volume = rows[i]
+        if i + 1 < len(rows):
+            scale *= _split_scale(c, rows[i + 1][5])
+        o, h, l = (x * _split_scale(x, c) for x in (o, h, l))  # a bar can mix both scales too
+        if abs(scale - 1) > 1e-9:
+            changed += 1
+            o, h, l, c, volume = o * scale, h * scale, l * scale, c * scale, int(volume / scale)
+        o, h, l, c = (round(x, 2) for x in (o, h, l, c))
+        out.append((symbol, day, o, max(o, h, l, c), min(o, h, l, c), c, volume))
+    return out[::-1], changed
+
+
+def drop_closed_days(series):
+    """The source repeats the last price on market holidays. A day on which nothing traded is not a trading day."""
+    traded = {row[1] for rows in series.values() for row in rows if row[6] > 0}
+    return {s: kept for s, rows in series.items() if (kept := [r for r in rows if r[1] in traded])}
+
+
+# ---------- fetching ----------
+
+def parse_history(symbol, item):
+    """Turn one Yahoo chart result into rows of (symbol, date, open, high, low, close, volume)."""
+    quote = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+    columns = [quote.get(k) or [] for k in ("open", "high", "low", "close", "volume")]
+    ok = lambda x: x is not None and x > 0
+    rows = {}
+    for ts, o, h, l, c, v in zip(item.get("timestamp") or [], *columns):
+        day = datetime.fromtimestamp(ts, tz=PKT).date()
+        if not ok(c) or day.weekday() >= 5:
+            continue
+        c = round(float(c), 2)
+        if c <= 0:
+            continue
+        o = round(float(o), 2) if ok(o) else c
+        h = round(max(float(h) if ok(h) else c, o, c), 2)
+        l = round(min(float(l) if ok(l) else c, o, c), 2)
+        rows[day.isoformat()] = (symbol, day.isoformat(), o, h, l, c, max(0, int(v or 0)))
+    # The latest price, but only if it is newer than the bars. For PSX this field can be years old.
+    meta = item.get("meta") or {}
+    price, when = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+    if rows and ok(price) and when:
+        day = datetime.fromtimestamp(when, tz=PKT).date()
+        if day.isoformat() > max(rows) and day.weekday() < 5:
+            p = round(float(price), 2)
+            rows[day.isoformat()] = (symbol, day.isoformat(), p, p, p, p, int(meta.get("regularMarketVolume") or 0))
+    return [rows[d] for d in sorted(rows)]
+
+
 def fetch_symbol_history(symbol: str, range_: str = "2y", min_rows: int = 5):
-    """Fetch OHLCV daily series from Yahoo Finance (.KA ticker)."""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.KA?range={range_}&interval=1d"
-    try:
-        r = httpx.get(url, timeout=12, headers=HEADERS, follow_redirects=True)
-        if r.status_code != 200:
-            return symbol, None, f"HTTP {r.status_code}"
-        payload = r.json()
-        res = (payload.get("chart") or {}).get("result")
-        if not res:
-            return symbol, None, "Empty result"
-        item = res[0]
-        timestamps = item.get("timestamp") or []
-        quote = ((item.get("indicators") or {}).get("quote") or [{}])[0]
-        opens = quote.get("open") or []
-        highs = quote.get("high") or []
-        lows = quote.get("low") or []
-        closes = quote.get("close") or []
-        volumes = quote.get("volume") or []
-
-        rows_by_date = {}
-        for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
-            if c is None or c <= 0:
+    """Daily prices for one stock: (symbol, rows, None), or (symbol, None, reason)."""
+    reason = "No answer"
+    for host in ("query1", "query2"):  # the source sometimes says 404 for a stock it has, so ask twice
+        try:
+            r = httpx.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}.KA",
+                          params={"range": range_, "interval": "1d"}, timeout=5, headers=HEADERS, follow_redirects=True)
+            if r.status_code != 200:
+                reason = f"HTTP {r.status_code}"
                 continue
-            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-            if dt.weekday() >= 5:
-                continue
-            day = dt.date().isoformat()
-            c = round(float(c), 2)
-            o = round(float(o), 2) if (o is not None and o > 0) else c
-            h = round(max(float(h) if (h is not None and h > 0) else c, o, c), 2)
-            l = round(min(float(l) if (l is not None and l > 0) else c, o, c), 2)
-            vol = max(0, int(v)) if v is not None else 0
-            rows_by_date[day] = (symbol, day, o, h, l, c, vol)
-
-        # Incorporate latest regularMarketPrice into the latest bar if valid
-        meta = item.get("meta") or {}
-        live_price = meta.get("regularMarketPrice")
-        live_ts = meta.get("regularMarketTime")
-        if live_price and live_price > 0 and live_ts:
-            dt = datetime.fromtimestamp(live_ts, tz=timezone.utc)
-            if dt.weekday() < 5:
-                day = dt.date().isoformat()
-                lp = round(float(live_price), 2)
-                if day in rows_by_date:
-                    sym, d, o, h, l, _, vol = rows_by_date[day]
-                    rows_by_date[day] = (sym, d, o, max(h, lp), min(l, lp), lp, vol)
-                else:
-                    rows_by_date[day] = (symbol, day, lp, lp, lp, lp, int(meta.get("regularMarketVolume") or 0))
-
-        rows = [rows_by_date[d] for d in sorted(rows_by_date)]
-        if len(rows) < min_rows:
-            return symbol, None, "Too few trading days"
-        return symbol, rows, None
-    except Exception as e:
-        return symbol, None, str(e)[:120]
+            result = (r.json().get("chart") or {}).get("result")
+            rows = parse_history(symbol, result[0]) if result else []
+            if len(rows) >= min_rows:
+                return symbol, rows, None
+            reason = "Too few trading days"
+        except httpx.HTTPError as error:
+            reason = type(error).__name__
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            log.warning("Unreadable prices for %s: %s", symbol, error)
+            reason = "Unreadable answer"
+    return symbol, None, reason
 
 
-def _parse_rss_date(raw: str | None) -> str:
-    if not raw:
-        return datetime.now(timezone.utc).date().isoformat()
+def _fetch_many(symbols, **options):
+    """Fetch side by side, and stop waiting after FETCH_SECONDS."""
+    series, failed = {}, {s: "Timed out" for s in symbols}
+    pool = ThreadPoolExecutor(max_workers=16)
+    futures = [pool.submit(fetch_symbol_history, s, **options) for s in symbols]
     try:
-        return parsedate_to_datetime(raw).date().isoformat()
-    except Exception:
-        return datetime.now(timezone.utc).date().isoformat()
+        for future in as_completed(futures, timeout=FETCH_SECONDS):
+            symbol, rows, reason = future.result()
+            if rows:
+                series[symbol] = rows
+                del failed[symbol]
+            else:
+                failed[symbol] = reason
+    except Timeout:
+        log.warning("Price fetch stopped after %s seconds", FETCH_SECONDS)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return series, [{"symbol": s, "error": why} for s, why in failed.items()]
 
 
-def _match_symbol(title: str, available_symbols: dict[str, tuple]) -> str | None:
+def _parse_rss_date(raw):
+    """The date of a headline in Pakistan, or None. A missing date is never replaced with today's."""
+    try:
+        when = parsedate_to_datetime(raw or "")
+    except (ValueError, TypeError, IndexError):
+        return None
+    when = when.astimezone(PKT) if when.tzinfo else when
+    return when.date().isoformat() if when.date() <= datetime.now(PKT).date() + timedelta(days=1) else None
+
+
+# These tickers are also ordinary words or names, so they count only in capitals.
+_WORD_TICKERS = {"luck", "fatima", "mughal", "feroz", "image", "treet", "unity"}
+
+
+def match_news(title, companies):
+    """(symbol, sector) for a headline. General sector news gets a sector and no symbol,
+    so it is never counted as news about one company."""
     low = title.lower()
-    for sym, info in available_symbols.items():
-        for kw in info["keywords"]:
-            if re.search(r"\b" + re.escape(kw) + r"\b", low):
-                return sym
-    for sector, pat in _SECTOR_KEYWORDS.items():
-        if re.search(pat, low):
-            for sym, info in available_symbols.items():
-                if info["sector"] == sector:
-                    return sym
-    return None
+    for symbol, info in companies.items():
+        for word in info["keywords"]:
+            capitals = " " not in word and (len(word) <= 4 or word in _WORD_TICKERS)
+            if re.search(r"\b" + re.escape(word.upper() if capitals else word) + r"\b", title if capitals else low):
+                return symbol, info["sector"]
+    for sector, pattern in _SECTOR_KEYWORDS.items():
+        if re.search(pattern, low):
+            return None, sector
+    return None, None
 
 
-def fetch_live_news(available_symbols: dict[str, tuple], max_per_feed: int = 35):
-    """Fetch live headlines from Pakistani business RSS feeds."""
-    items = []
-    errors = []
-    seen = set()
+def fetch_live_news(companies, max_per_feed: int = 35):
+    """Rows of (symbol or None, date, headline, feed, link, sector), and a list of feeds that failed."""
+    items, errors, seen = [], [], set()
     for source, url in RSS_FEEDS:
         try:
-            r = httpx.get(url, timeout=10, headers=HEADERS, follow_redirects=True)
+            r = httpx.get(url, timeout=8, headers=HEADERS, follow_redirects=True)
             if r.status_code != 200:
                 errors.append(f"{source}: HTTP {r.status_code}")
                 continue
-            root = ET.fromstring(r.content)
-            count = 0
-            for node in root.findall(".//item"):
-                if count >= max_per_feed:
-                    break
-                title = (node.findtext("title") or "").strip()
-                link = (node.findtext("link") or "").strip()
-                pub = _parse_rss_date(node.findtext("pubDate"))
-                if not title or title.lower() in seen:
-                    continue
-                seen.add(title.lower())
-                sym = _match_symbol(title, available_symbols)
-                # Keep PSX/market/business relevant news, mapping general items to first stock if unmatched
-                if not sym:
-                    continue
-                items.append((sym, pub, title[:280], source, link[:500]))
-                count += 1
-        except Exception as e:
-            errors.append(f"{source}: {str(e)[:80]}")
+            nodes = ET.fromstring(r.content).findall(".//item")
+        except (httpx.HTTPError, ET.ParseError, ValueError) as error:
+            errors.append(f"{source}: {type(error).__name__}")
+            continue
+        count = 0
+        for node in nodes:
+            title = " ".join((node.findtext("title") or "").split())
+            link = (node.findtext("link") or "").strip()
+            published = _parse_rss_date(node.findtext("pubDate"))
+            if count >= max_per_feed or not title or not published or title.lower() in seen:
+                continue
+            symbol, sector = match_news(title, companies)
+            if not sector:
+                continue
+            seen.add(title.lower())
+            link = link if link.startswith(("https://", "http://")) and len(link) <= 500 else None
+            items.append((symbol, published, title[:280], source, link, sector))
+            count += 1
     return items, errors
 
 
+# ---------- status ----------
+
+def days_behind(as_of, now=None):
+    """Finished weekdays since `as_of`. Public holidays count too, so one or two is normal."""
+    now = (now or datetime.now(PKT)).astimezone(PKT)
+    last_done = now.date() if now.hour >= 18 else now.date() - timedelta(days=1)
+    day, count = date.fromisoformat(as_of), 0
+    while day < last_done and count < 99:
+        day += timedelta(days=1)
+        count += day.weekday() < 5
+    return count
+
+
+def public_meta(db):
+    """Where the data comes from and how old it is, for the API and the page."""
+    meta = data.read_meta(db)
+    real = meta["mode"] == "live"
+    behind = days_behind(meta["as_of"]) if real else 0
+    return {**meta, "delayed": real, "days_behind": behind, "stale": behind >= 4,
+            "live_error": None if real else _last_error, "storage": "temporary" if HOSTED else "local"}
+
+
 def read_meta():
-    if META_PATH.exists():
+    db = data.connect()
+    try:
+        return public_meta(db)
+    finally:
+        db.close()
+
+
+# ---------- storing ----------
+
+_busy = threading.Lock()  # one sync at a time
+_last_try = {"full": 0.0, "quotes": 0.0}
+_last_error = None
+
+
+def _store_stock(db, symbol, rows):
+    """Replace every bar and indicator of one stock."""
+    db.execute("DELETE FROM prices_daily WHERE symbol = ?", (symbol,))
+    db.execute("DELETE FROM indicators_daily WHERE symbol = ?", (symbol,))
+    db.executemany("INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?)", [(*r, SOURCE) for r in rows])
+    columns = compute_all([r[5] for r in rows], [r[6] for r in rows])
+    marks = ",".join("?" * (len(data.INDICATORS) + 2))
+    db.executemany(f"INSERT INTO indicators_daily VALUES ({marks})",
+                   [(symbol, r[1], *values) for r, values in zip(rows, zip(*columns.values()))])
+
+
+def _store_market(db):
+    """Equal-weight index and breadth, worked out from the stocks."""
+    level, rows = 1000.0, []
+    for day, move, rising, falling in db.execute(
+            """SELECT trade_date, AVG(return_1d), SUM(return_1d > 0), SUM(return_1d < 0)
+               FROM indicators_daily GROUP BY trade_date ORDER BY trade_date""").fetchall():
+        level *= 1 + (move or 0) / 100
+        rows.append((day, level, rising or 0, falling or 0))
+    db.execute("DELETE FROM market_daily")
+    db.executemany("INSERT INTO market_daily VALUES (?,?,?,?)", rows)
+
+
+def _stored_rows(symbols=None):
+    """Bars already saved from an earlier real sync."""
+    out = {}
+    if Path(data.DB_PATH).exists():
+        db = data.connect()
         try:
-            return json.loads(META_PATH.read_text(encoding="utf-8"))
-        except Exception:
+            if data.read_meta(db)["mode"] == "live":
+                for r in db.execute("SELECT symbol, trade_date, open, high, low, close, volume FROM prices_daily ORDER BY symbol, trade_date"):
+                    if symbols is None or r["symbol"] in symbols:
+                        out.setdefault(r["symbol"], []).append(tuple(r))
+        except sqlite3.OperationalError:  # a file from an older version
             pass
-    return {
-        "mode": "simulated",
-        "source": data.SOURCE,
-        "last_synced": None,
-        "as_of": data.AS_OF.isoformat(),
-        "stocks_fetched": 0,
-        "stocks_failed": [],
-        "news_fetched": 0,
-        "news_errors": [],
-    }
+        finally:
+            db.close()
+    return out
 
 
-def _write_meta(meta: dict):
-    META_PATH.parent.mkdir(parents=True, exist_ok=True)
-    META_PATH.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+def _swap(tmp, target):
+    """Put the finished database in place. Windows refuses to replace a file that a request is reading,
+    so then the contents are copied in, which SQLite does as one transaction."""
+    try:
+        os.replace(tmp, target)
+    except PermissionError:
+        source, dest = sqlite3.connect(tmp), sqlite3.connect(target, timeout=10)
+        source.backup(dest)
+        source.close()
+        dest.close()
+        tmp.unlink(missing_ok=True)
 
 
-def sync_live_data(db_path=None):
-    """Fetch real PSX prices + live news and atomically rebuild app.db."""
-    target = Path(db_path) if db_path else data.DB_PATH
+def sync_live_data():
+    """Fetch two years of prices and the latest news, and rebuild app.db from them."""
+    target = Path(data.DB_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
-
-    series = {}
-    failed = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(fetch_symbol_history, c[0]): c for c in PSX_COMPANIES}
-        for fut in as_completed(futures):
-            sym, rows, err = fut.result()
-            if rows:
-                series[sym] = rows
-            else:
-                failed.append({"symbol": sym, "error": err})
-
-    if not series:
-        raise RuntimeError("Could not reach any live PSX stock feeds. Check internet connection.")
-
-    company_map = {
-        c[0]: {"name": c[1], "sector": c[2], "eps": c[3], "dividend": c[4], "keywords": c[5]}
-        for c in PSX_COMPANIES
-        if c[0] in series
-    }
-
-    news_rows, news_errors = fetch_live_news(company_map)
+    series, failed = _fetch_many([c[0] for c in PSX_COMPANIES])
+    if len(series) < len(PSX_COMPANIES) / 2:  # too few to describe the market
+        raise SyncFailed("The price source is not answering properly. Try again in a few minutes.")
+    kept = _stored_rows({f["symbol"] for f in failed})  # a stock that fails this time keeps its older prices
+    series = drop_closed_days({**kept, **series})
+    adjusted = {}
+    for symbol, rows in series.items():
+        series[symbol], changed = adjust_splits(rows)
+        if changed:
+            adjusted[symbol] = changed
+    companies = {c[0]: {"name": c[1], "sector": c[2], "eps": c[3], "dividend": c[4], "keywords": c[5]}
+                 for c in PSX_COMPANIES if c[0] in series}
+    news, news_errors = fetch_live_news(companies)
+    as_of = max(rows[-1][1] for rows in series.values())
+    meta = {"mode": "live", "source": SOURCE, "last_synced": datetime.now(timezone.utc).isoformat(),
+            "last_full_sync": time.time(), "as_of": as_of, "stocks_fetched": len(series) - len(kept),
+            "stocks_failed": failed, "news_fetched": len(news), "news_errors": news_errors,
+            "news_sources": sorted({n[3] for n in news}), "split_adjusted": adjusted}
 
     tmp = target.with_suffix(".live.tmp")
     tmp.unlink(missing_ok=True)
     db = sqlite3.connect(tmp)
-    db.executescript(data.SCHEMA)
-    # Ensure url column exists on news_items for live clickable links
-    cols = {r[1] for r in db.execute("PRAGMA table_info(news_items)")}
-    if "url" not in cols:
-        db.execute("ALTER TABLE news_items ADD COLUMN url TEXT")
-
-    latest_date = max(rows[-1][1] for rows in series.values())
-    source_label = "PSX Live (Yahoo Finance .KA)"
-
-    db.executemany(
-        "INSERT INTO companies VALUES (?,?,?,?,?,?)",
-        [(sym, info["name"], info["sector"], info["eps"], info["dividend"], latest_date) for sym, info in company_map.items()],
-    )
-
-    for sym, rows in series.items():
-        db.executemany("INSERT INTO prices_daily VALUES (?,?,?,?,?,?,?,?)", [(*r, source_label) for r in rows])
-        columns = compute_all([r[5] for r in rows], [r[6] for r in rows])
-        marks = ",".join("?" * (len(data.INDICATORS) + 2))
-        db.executemany(
-            f"INSERT INTO indicators_daily VALUES ({marks})",
-            [(sym, r[1], *values) for r, values in zip(rows, zip(*columns.values()))],
-        )
-
-    db.executemany(
-        "INSERT INTO news_items (symbol, published_at, headline, source, url) VALUES (?,?,?,?,?)",
-        news_rows,
-    )
-
-    level, market_rows = 1000.0, []
-    for day, move, rising, falling in db.execute(
-        """SELECT trade_date, AVG(return_1d), SUM(return_1d > 0), SUM(return_1d < 0)
-           FROM indicators_daily GROUP BY trade_date ORDER BY trade_date"""
-    ).fetchall():
-        level *= 1 + (move or 0) / 100
-        market_rows.append((day, level, rising or 0, falling or 0))
-    db.executemany("INSERT INTO market_daily VALUES (?,?,?,?)", market_rows)
-    db.execute(f"PRAGMA user_version = {data.DATA_VERSION}")
-    db.commit()
-    db.close()
-    os.replace(tmp, target)
-
-    # Also auto-tag fetched news with rule-based sentiment in state.db
     try:
-        sdb = data.connect()
-        with sdb:
-            for sym, _, headline, _, _ in news_rows:
-                sent, reason = analysis.classify_headline(headline)
-                sdb.execute(
-                    "INSERT OR IGNORE INTO news_tags (symbol, headline, sentiment, reason, model) VALUES (?,?,?,?,?)",
-                    (sym, headline, sent, reason, "rules-lexicon"),
-                )
-        sdb.close()
-    except Exception as e:
-        log.warning("Could not pre-tag live news: %s", e)
+        db.executescript(data.SCHEMA)
+        db.executemany("INSERT INTO companies VALUES (?,?,?,?,?,?)",
+                       [(s, i["name"], i["sector"], i["eps"], i["dividend"], as_of) for s, i in companies.items()])
+        for symbol, rows in series.items():
+            _store_stock(db, symbol, rows)
+        db.executemany("INSERT INTO news_items (symbol, published_at, headline, source, url, sector) VALUES (?,?,?,?,?,?)", news)
+        _store_market(db)
+        data.write_meta(db, meta)
+        db.execute(f"PRAGMA user_version = {data.DATA_VERSION}")
+        db.commit()
+    finally:
+        db.close()
+    _swap(tmp, target)
 
-    meta = {
-        "mode": "live",
-        "source": source_label,
-        "last_synced": datetime.now(timezone.utc).isoformat(),
-        "as_of": latest_date,
-        "stocks_fetched": len(series),
-        "stocks_failed": failed,
-        "news_fetched": len(news_rows),
-        "news_errors": news_errors,
-    }
-    _write_meta(meta)
+    db = data.connect()
+    try:
+        tag_by_rules(db)
+    finally:
+        db.close()
     return meta
 
 
-def _fetch_latest_quote(symbol: str):
-    """Lightweight intraday quote fetch (range=5d) for fast real-time updates."""
-    return fetch_symbol_history(symbol, range_="5d", min_rows=1)
+def tag_by_rules(db):
+    """Tag every untagged headline by keywords. Returns how many were tagged."""
+    todo = [n for n in data.news(db) if not n["sentiment"]]
+    with db:
+        db.executemany("INSERT OR IGNORE INTO news_tags VALUES (?,?,?,?,?)",
+                       [(n["symbol"] or "", n["headline"], *analysis.classify_headline(n["headline"]), data.RULES_MODEL) for n in todo])
+    return len(todo)
 
 
 def refresh_live_quotes():
-    """Fast real-time refresh: updates latest bars & indicators in place without wiping history."""
-    meta = read_meta()
-    if meta.get("mode") != "live":
+    """Fetch the last few days only, and update the stocks whose bars changed."""
+    db = data.connect()
+    try:
+        meta = data.read_meta(db)
+    finally:
+        db.close()
+    if meta["mode"] != "live" or time.time() - meta.get("last_full_sync", 0) > FULL_SYNC_HOURS * 3600:
         return sync_live_data()
-
+    stored = _stored_rows()
+    fresh, failed = _fetch_many(list(stored), range_="5d", min_rows=1)
+    if len(fresh) < len(stored) / 2:
+        raise SyncFailed("The price source is not answering properly. The prices shown are from the last successful update.")
+    known_days = {r[1] for rows in stored.values() for r in rows}
+    traded = known_days | {r[1] for rows in fresh.values() for r in rows if r[6] > 0}
+    changed = {}
+    for symbol, new in fresh.items():
+        bars = {r[1]: r for r in stored[symbol]} | {r[1]: r for r in new if r[1] in traded}
+        rows, _ = adjust_splits([bars[d] for d in sorted(bars)])
+        if rows != stored[symbol]:
+            changed[symbol] = rows
     db = data.connect()
-    symbols = [r[0] for r in db.execute("SELECT symbol FROM companies ORDER BY symbol")]
-    db.close()
-
-    updates = {}
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = {pool.submit(_fetch_latest_quote, sym): sym for sym in symbols}
-        for fut in as_completed(futures):
-            sym, rows, _ = fut.result()
-            if rows:
-                updates[sym] = rows
-
-    if not updates:
-        return meta
-
-    db = data.connect()
-    source_label = meta.get("source", "PSX Live (Yahoo Finance .KA)")
-    latest_date = meta.get("as_of")
-    with db:
-        for sym, rows in updates.items():
-            for r in rows:
-                db.execute(
-                    """INSERT INTO prices_daily (symbol, trade_date, open, high, low, close, volume, source)
-                       VALUES (?,?,?,?,?,?,?,?)
-                       ON CONFLICT(symbol, trade_date) DO UPDATE SET
-                         high=MAX(high, excluded.high),
-                         low=MIN(low, excluded.low),
-                         close=excluded.close,
-                         volume=MAX(volume, excluded.volume),
-                         source=excluded.source""",
-                    (*r, source_label),
-                )
-            hist = db.execute(
-                "SELECT trade_date, close, volume FROM prices_daily WHERE symbol=? ORDER BY trade_date",
-                (sym,),
-            ).fetchall()
-            if hist:
-                cols = compute_all([h[1] for h in hist], [h[2] for h in hist])
-                marks = ",".join("?" * (len(data.INDICATORS) + 2))
-                # Update only the most recent 5 rows for speed
-                for idx in range(max(0, len(hist) - 5), len(hist)):
-                    vals = [cols[name][idx] for name in data.INDICATORS]
-                    db.execute(
-                        f"INSERT OR REPLACE INTO indicators_daily VALUES ({marks})",
-                        (sym, hist[idx][0], *vals),
-                    )
-                if hist[-1][0] > (latest_date or ""):
-                    latest_date = hist[-1][0]
-
-        # Recompute market_daily for updated dates
-        days = db.execute(
-            """SELECT trade_date, AVG(return_1d), SUM(return_1d > 0), SUM(return_1d < 0)
-               FROM indicators_daily GROUP BY trade_date ORDER BY trade_date"""
-        ).fetchall()
-        level, mrows = 1000.0, []
-        for day, move, rising, falling in days:
-            level *= 1 + (move or 0) / 100
-            mrows.append((day, level, rising or 0, falling or 0))
-        db.executemany("INSERT OR REPLACE INTO market_daily VALUES (?,?,?,?)", mrows)
-    db.close()
-
-    meta["last_synced"] = datetime.now(timezone.utc).isoformat()
-    meta["as_of"] = latest_date
-    meta["quotes_updated"] = len(updates)
-    _write_meta(meta)
+    try:
+        with db:
+            for symbol, rows in changed.items():
+                _store_stock(db, symbol, rows)
+            if changed:
+                _store_market(db)
+            meta |= {"as_of": db.execute("SELECT MAX(trade_date) FROM prices_daily").fetchone()[0],
+                     "last_synced": datetime.now(timezone.utc).isoformat(),
+                     "quotes_updated": len(changed), "quotes_failed": failed}
+            data.write_meta(db, meta)
+    finally:
+        db.close()
     return meta
+
+
+# ---------- entry points used by the API ----------
+
+def _pause(kind):
+    """Anyone can press the button, so repeated presses must not hammer the source."""
+    if kind == "full":
+        return 60
+    now = datetime.now(PKT)
+    return 55 if now.weekday() < 5 and 9 <= now.hour < 20 else 900  # prices hardly change when the market is shut
+
+
+def update(kind):
+    """Run a "full" sync or a "quotes" refresh, unless one ran just now or is still running."""
+    global _last_error
+    recent = lambda: time.monotonic() - _last_try[kind] < _pause(kind) if _last_try[kind] else False
+    if recent():
+        return {**read_meta(), "skipped": True}
+    with _busy:  # a second caller waits, then sees the finished result
+        if recent():
+            return {**read_meta(), "skipped": True}
+        _last_try[kind] = time.monotonic()
+        try:
+            sync_live_data() if kind == "full" else refresh_live_quotes()
+            _last_error = None
+        except SyncFailed as error:
+            _last_error = str(error)
+            raise
+        except Exception:
+            log.exception("Live update failed")
+            _last_error = "The live update failed. Try again in a few minutes."
+            raise SyncFailed(_last_error) from None
+    return {**read_meta(), "skipped": False}
+
+
+def start():
+    """Prepare both database files when the app starts."""
+    if HOSTED and not Path(data.DB_PATH).exists():
+        data.prepare_state()
+        try:
+            update("full")
+        except SyncFailed as error:
+            log.warning("Real prices not loaded at start: %s", error)
+    data.prepare()
+
+
+def ensure_real_data():
+    """On the hosted site every new server instance starts empty, so it loads real prices by itself.
+    Without this, one request could show real companies and the next one simulated companies."""
+    if not HOSTED:
+        return
+    meta = read_meta()
+    if meta["mode"] != "live" or time.time() - meta.get("last_full_sync", 0) > FULL_SYNC_HOURS * 3600:
+        try:
+            update("full")
+        except SyncFailed as error:
+            log.warning("Real prices not loaded: %s", error)

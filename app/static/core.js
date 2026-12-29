@@ -1,5 +1,5 @@
 // Shared helpers: page building, server calls, number formats and small charts.
-export const state = { meta: null, stocks: [], user: null, watched: new Set(), rules: [], request: "", parsed: null, chat: [] };
+export const state = { meta: null, stocks: [], user: null, watched: new Set(), rules: [], request: "", parsed: null, chat: [], touched: false };
 
 // Text is always added as text, never as HTML.
 export function el(tag, props = {}, ...children) {
@@ -24,10 +24,26 @@ export async function api(path, method = "GET", body) {
   try {
     response = await fetch("/api" + path, { method, ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
   } catch { throw new Error("The server could not be reached. Check that it is running."); }
+  noteSource(response.headers);
   if (response.ok) return response.json();
   const detail = (await response.json().catch(() => ({}))).detail;
   if (response.status === 401 && state.user && path !== "/login") { state.user = null; state.watched.clear(); dispatchEvent(new Event("userchange")); }
   throw new Error(typeof detail === "string" ? detail : response.status === 422 ? "Check what you entered, then try again." : "The server had a problem. Try again.");
+}
+
+// Every answer says which data it was based on. If that changes, the label at the top changes with it.
+function noteSource(headers) {
+  const mode = headers.get("X-Data-Mode"), as_of = headers.get("X-Data-As-Of");
+  if (!mode || !state.meta || (mode === state.meta.mode && as_of === state.meta.as_of)) return;
+  const switched = mode !== state.meta.mode;
+  state.meta = { ...state.meta, mode, as_of, last_synced: headers.get("X-Data-Synced") || null };
+  updateModeTag();
+  if (switched) loadBasics().catch((error) => console.warn(error.message));
+}
+export async function loadBasics() {
+  [state.meta, state.stocks] = await Promise.all([api("/meta"), api("/stocks")]);
+  document.getElementById("all-stocks").replaceChildren(...state.stocks.map((s) => el("option", { value: `${s.name} (${s.symbol})` })));
+  updateModeTag();
 }
 
 export const errorNote = (error) => el("div", { className: "note bad", role: "alert" }, error.message);
@@ -65,12 +81,10 @@ export async function syncLive(onDone) {
   if (btn) { btn.disabled = true; btn.textContent = "Syncing…"; }
   try {
     const meta = await api("/live/sync", "POST");
-    state.meta = await api("/meta");
-    state.stocks = await api("/stocks");
-    const dl = document.getElementById("all-stocks");
-    if (dl) dl.replaceChildren(...state.stocks.map((s) => el("option", { value: `${s.name} (${s.symbol})` })));
-    updateModeTag();
-    toast(`Synced ${meta.stocks_fetched} PSX stocks & ${meta.news_fetched} live news headlines.`);
+    await loadBasics();
+    toast(meta.mode !== "live" ? meta.live_error ?? "Real prices could not be loaded."
+      : meta.skipped ? "Already up to date. Prices were fetched less than a minute ago."
+      : `Fetched ${meta.stocks_fetched} PSX stocks and ${meta.news_fetched} headlines. Latest close: ${niceDate(meta.as_of)}.`);
     if (onDone) await onDone();
   } catch (e) { toast("Sync failed: " + e.message); }
   if (btn) { btn.disabled = false; btn.textContent = old || "Sync live"; }
@@ -80,21 +94,31 @@ export function updateModeTag() {
   const foot = document.getElementById("footer");
   if (tag && state.meta) {
     const isLive = state.meta.mode === "live";
-    const t = state.meta.last_synced ? new Date(state.meta.last_synced).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
-    tag.textContent = isLive ? `Live PSX · ${state.stocks.length} · ${t || state.meta.as_of}` : "Simulated data";
-    tag.classList.toggle("live", isLive);
+    tag.textContent = isLive ? `PSX close ${niceDate(state.meta.as_of, true)} · delayed` : "Simulated data";
+    tag.title = isLive ? `Real PSX closing prices, not real-time quotes. Last fetched ${fetchedAt()}.` : "Fictional companies and prices.";
+    tag.classList.toggle("live", isLive && !state.meta.stale);
+    document.getElementById("auto-live").hidden = !isLive; // there is nothing to refresh in simulated data
+    const notice = document.getElementById("notice");
+    notice.textContent = !isLive && state.meta.live_error ? `Real PSX prices could not be loaded, so you are seeing simulated data about fictional companies. ${state.meta.live_error}`
+      : isLive && state.meta.stale ? `These prices are ${state.meta.days_behind} weekdays old. The price source has published nothing newer.` : "";
+    notice.hidden = !notice.textContent;
   }
   if (foot && state.meta) foot.textContent = state.meta.disclaimer;
 }
 
+export const fetchedAt = () => (state.meta.last_synced ? new Date(state.meta.last_synced).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "never");
+
+// Calls onDone only when prices really changed.
 export async function refreshQuotes(onDone) {
   try {
-    const meta = await api("/live/quotes", "POST");
+    const before = state.meta.last_synced, meta = await api("/live/quotes", "POST");
+    const changed = meta.last_synced !== before && meta.quotes_updated !== 0;
     state.meta = { ...state.meta, ...meta };
-    state.stocks = await api("/stocks");
     updateModeTag();
+    if (!changed) return;
+    await loadBasics();
     if (onDone) await onDone();
-  } catch (e) { console.warn("Auto-live refresh failed:", e.message); }
+  } catch (e) { console.warn("Price refresh failed:", e.message); }
 }
 
 export const filled = (parts) => parts.map((p) => (p.fact
@@ -147,6 +171,7 @@ export const col = {
 };
 
 export function spark(values) {
+  if (values.length < 2) return "n/a";
   const lo = Math.min(...values), hi = Math.max(...values);
   const points = values.map((v, i) => `${(2 + (i / (values.length - 1)) * 86).toFixed(1)},${(24 - ((v - lo) / (hi - lo || 1)) * 20).toFixed(1)}`).join(" ");
   const root = svg("svg", { width: 90, height: 28, class: "spark", role: "img", "aria-label": `From ${num(values[0])} to ${num(values.at(-1))}` });
@@ -157,6 +182,7 @@ export function spark(values) {
 // Line chart with range buttons, a hover readout and a table of the same values.
 // series: [key, label, colour]. With `rebase`, every line starts the visible range at 100.
 export function lineChart(title, history, series, { rebase = false, height = 280, range = 252, ranges = true } = {}) {
+  if (history.length < 2) return card(title, el("p", { className: "muted", style: "margin:0" }, "There is not enough history to draw this yet."));
   const holder = el("div", { className: "chart" });
   const options = [["3M", 63], ["6M", 126], ["1Y", 252], ["All", 9999]];
   let days = ranges ? range : 9999, shown = history;
@@ -172,7 +198,7 @@ export function lineChart(title, history, series, { rebase = false, height = 280
     rows.replaceChildren(...shown.slice(-20).reverse().map((d) => el("tr", {}, el("td", {}, niceDate(d.date)), series.map(([k]) => el("td", { className: "num" }, num(d[k]))))));
     if (holder.clientWidth) plot(holder, shown, series, height);
   };
-  new ResizeObserver(draw).observe(holder);
+  new ResizeObserver(() => requestAnimationFrame(draw)).observe(holder);
   draw();
   return el("section", { className: "card" },
     el("div", { className: "row between" }, el("h2", { style: "margin:0" }, title), ranges && el("div", { className: "row" }, buttons)),

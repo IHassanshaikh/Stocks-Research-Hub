@@ -1,7 +1,10 @@
 """Market overview, comparison, strategy test and data checks."""
 from collections import defaultdict
 
+from fastapi import HTTPException
+
 from . import data, screener
+from .limits import DAY_LIMIT
 
 REBALANCE_DAYS = 21
 COST = 0.003  # assumed cost of each buy or sell, as a share of its value
@@ -13,23 +16,28 @@ def overview(db):
     rows = data.latest(db)
     history = [dict(r) for r in db.execute("SELECT trade_date AS date, level, rising, falling FROM market_daily ORDER BY trade_date")]
     today, before = history[-1], history[-2]
-    ranked = sorted(rows, key=lambda r: r["return_1d"], reverse=True)
+    # A stock that did not trade on the last day keeps its older price, which is not a move "today".
+    traded = [r for r in rows if r["trade_date"] == today["date"] and r["return_1d"] is not None]
+    ranked = sorted(traded, key=lambda r: r["return_1d"], reverse=True)
     sectors = defaultdict(list)
     for r in rows:
         sectors[r["sector"]].append(r)
-    average = lambda items, key: sum(i[key] for i in items) / len(items)
+    def average(items, key):
+        values = [i[key] for i in items if i[key] is not None]
+        return sum(values) / len(values) if values else None
     pick = lambda items: [{k: r[k] for k in ("symbol", "name", "close", "return_1d")} for r in items]
     return {
         "as_of": today["date"], "level": today["level"], "change": (today["level"] / before["level"] - 1) * 100,
         "rising": today["rising"], "falling": today["falling"], "total": len(rows),
+        "unchanged": sum(1 for r in traded if r["return_1d"] == 0), "not_traded": len(rows) - len(traded),
         "above_200": sum(1 for r in rows if (r["gap_sma_200"] or 0) > 0),
         "with_200": sum(1 for r in rows if r["gap_sma_200"] is not None),
         "history": history,
         "gainers": pick([r for r in ranked if r["return_1d"] > 0][:5]),
         "losers": pick([r for r in reversed(ranked) if r["return_1d"] < 0][:5]),
-        "active": sorted(({k: r[k] for k in ("symbol", "name", "volume_ratio")} for r in rows), key=lambda r: -r["volume_ratio"])[:5],
+        "active": sorted(({k: r[k] for k in ("symbol", "name", "volume_ratio")} for r in traded if r["volume_ratio"] is not None), key=lambda r: -r["volume_ratio"])[:5],
         "sectors": sorted(({"sector": s, "count": len(v), "return_1d": average(v, "return_1d"), "return_1m": average(v, "return_1m")}
-                           for s, v in sectors.items()), key=lambda s: -s["return_1m"]),
+                           for s, v in sectors.items()), key=lambda s: (s["return_1m"] is None, -(s["return_1m"] or 0))),
     }
 
 
@@ -56,19 +64,27 @@ def backtest(db, rules):
         closes[i][r["symbol"]] = r["close"]
         features[i][r["symbol"]] = dict(r)
     start = max([30] + [WARM_UP.get(r.metric, 0) for r in rules])
+    if len(days) < start + 2 * REBALANCE_DAYS:
+        raise HTTPException(400, "There is not enough price history to test these rules.")
+    # On a day without a trade, a holding is worth its last price. Before a stock's first day it has none.
+    known, last = [], {}
+    for i in range(len(days)):
+        last = {**last, **closes[i]}
+        known.append(last)
 
     def simulate(choose):
         value, held, curve, counts = 100.0, {}, [], []  # held: symbol -> number of shares
         target = None
         for i in range(start, len(days)):
             if held:
-                value = sum(n * closes[i][s] for s, n in held.items())
+                value = sum(n * known[i][s] for s, n in held.items())
             if target is not None:
+                target = [s for s in target if s in closes[i]]  # a stock that did not trade cannot be bought
                 new = {s: 1 / len(target) for s in target}
-                old = {s: n * closes[i][s] / value for s, n in held.items()}
+                old = {s: n * known[i][s] / value for s, n in held.items()}
                 traded = sum(abs(new.get(s, 0) - old.get(s, 0)) for s in {*new, *old})
                 value *= 1 - traded * COST
-                held = {s: w * value / closes[i][s] for s, w in new.items()}
+                held = {s: w * value / known[i][s] for s, w in new.items()}
                 target = None
             if (i - start) % REBALANCE_DAYS == 0 and i + 1 < len(days):
                 target = choose(list(features[i].values()))
@@ -98,12 +114,15 @@ def status(db):
             """SELECT COALESCE(SUM(expected - have), 0) FROM (SELECT COUNT(*) AS have,
                (SELECT COUNT(*) FROM market_daily m WHERE m.trade_date >= MIN(p.trade_date)) AS expected
                FROM prices_daily p GROUP BY symbol)""")),
-        ("Every stock has today's price", one(
+        ("No jump larger than PSX's daily limit (a bonus or rights issue can cause one)", one(
+            f"""SELECT COUNT(*) FROM (SELECT close, LAG(close) OVER (PARTITION BY symbol ORDER BY trade_date) AS before FROM prices_daily)
+                WHERE ABS(close / before - 1) > {DAY_LIMIT} AND ABS(close - before) > 1.05""")),
+        ("Every stock has the latest day's price", one(
             "SELECT COUNT(*) FROM companies WHERE symbol NOT IN (SELECT symbol FROM prices_daily WHERE trade_date = (SELECT MAX(trade_date) FROM market_daily))")),
     ]
     return {
         "counts": {"Companies": one("SELECT COUNT(*) FROM companies"), "Trading days": days,
                    "Daily prices": one("SELECT COUNT(*) FROM prices_daily"), "Headlines": one("SELECT COUNT(*) FROM news_items"),
-                   "Headlines tagged by AI": one("SELECT COUNT(*) FROM news_tags"), "Saved AI summaries": one("SELECT COUNT(DISTINCT symbol) FROM ai_outputs")},
+                   "Headlines tagged by AI": sum(1 for n in data.news(db) if n["tagged_by"] == "ai"), "Saved AI summaries": one("SELECT COUNT(DISTINCT symbol) FROM ai_outputs")},
         "checks": [{"name": name, "problems": count} for name, count in checks],
     }

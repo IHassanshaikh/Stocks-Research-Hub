@@ -7,6 +7,7 @@ import math
 import re
 
 from . import indicators
+from .limits import beyond_limit
 
 # Rule-based headline sentiment lexicon for instant offline/live news scoring.
 _POS_WORDS = re.compile(
@@ -14,7 +15,7 @@ _POS_WORDS = re.compile(
     r"growth|grow[sn]?|dividend|bonus|approval|approved|contract|export[s]?|expansion|expand[sed]*|"
     r"upgrade[sd]?|bullish|recovery|recover[sed]*|higher|boost[sed]*|rise[sn]?|rose|rising|outperform|"
     r"strong|positive|milestone|deal|agreement|rebound|surplus|inflow[s]?|launch(?:es|ed)?|"
-    r"cuts? rate|rate cut|easing|investment|invests?)\b",
+    r"cuts? rates?|rates? cuts?|easing|investment|invests?)\b",
     re.I,
 )
 _NEG_WORDS = re.compile(
@@ -30,7 +31,9 @@ _NEG_WORDS = re.compile(
 def classify_headline(headline: str):
     """Return (sentiment, reason) using transparent keyword matching."""
     pos = list(dict.fromkeys(m.group(0).lower() for m in _POS_WORDS.finditer(headline)))
-    neg = list(dict.fromkeys(m.group(0).lower() for m in _NEG_WORDS.finditer(headline)))
+    # "Rate cut" is one positive cue; its "cut" must not count again as a negative one.
+    rest = re.sub(r"\b(cuts? rates?|rates? cuts?)\b", " ", headline, flags=re.I)
+    neg = list(dict.fromkeys(m.group(0).lower() for m in _NEG_WORDS.finditer(rest)))
     if len(pos) > len(neg):
         return "positive", f"Positive cue: {', '.join(pos[:2])}"
     if len(neg) > len(pos):
@@ -140,10 +143,20 @@ def _ret(closes, days):
 
 
 def _cagr(closes):
-    if len(closes) < 252 or closes[0] <= 0:
-        return _ret(closes, len(closes) - 1)
+    if len(closes) <= 252 or closes[0] <= 0:
+        return None  # stretching less than a year to a year would mislead
     years = (len(closes) - 1) / 252
     return ((closes[-1] / closes[0]) ** (1 / years) - 1) * 100
+
+
+def price_jumps(history):
+    """Moves too large for one day of trading: usually a bonus or rights issue, sometimes a data fault."""
+    return [{"date": b["date"], "pct": round((b["close"] / a["close"] - 1) * 100, 1)}
+            for a, b in zip(history, history[1:]) if a["close"] > 0 and beyond_limit(a["close"], b["close"])]
+
+
+def _within(points, limit):
+    return max(-limit, min(limit, points))
 
 
 def _verdict(score):
@@ -223,11 +236,11 @@ def analyze_stock(row, history, news_items):
         if price > sma50:
             trend_pts += 10
             reasons.append({"factor": "Trend (50-day)", "impact": "bullish",
-                            "text": f"Trading {((price/sma50)-1)*100:+.1f}% above its 50-day average (Rs {sma50:,.2f})."})
+                            "text": f"Trading {((price/sma50)-1)*100:.1f}% above its 50-day average (Rs {sma50:,.2f})."})
         else:
             trend_pts -= 10
             reasons.append({"factor": "Trend (50-day)", "impact": "bearish",
-                            "text": f"Trading {((price/sma50)-1)*100:+.1f}% below its 50-day average (Rs {sma50:,.2f})."})
+                            "text": f"Trading {(1-(price/sma50))*100:.1f}% below its 50-day average (Rs {sma50:,.2f})."})
     if sma200:
         if price > sma200:
             trend_pts += 12
@@ -330,6 +343,7 @@ def analyze_stock(row, history, news_items):
         val_pts += 4
         reasons.append({"factor": "Dividend Yield", "impact": "bullish",
                         "text": f"Strong dividend yield of {dy:.1f}% cushions downside."})
+    val_pts = _within(val_pts, 15)
     score += val_pts
     signals_agree.append(1 if val_pts > 2 else -1 if val_pts < -2 else 0)
 
@@ -358,6 +372,7 @@ def analyze_stock(row, history, news_items):
         risk_pts -= 3
         reasons.append({"factor": "Volatility", "impact": "warning",
                         "text": f"High annualized volatility ({vol_30:.1f}%) — size positions carefully."})
+    risk_pts = _within(risk_pts, 10)
     score += risk_pts
     signals_agree.append(1 if risk_pts > 2 else -1 if risk_pts < -2 else 0)
 
@@ -366,13 +381,13 @@ def analyze_stock(row, history, news_items):
     if total_n > 0:
         news_pts = max(-10.0, min(10.0, news_score * 0.10))
         if pos_n > neg_n:
-            reasons.append({"factor": "Live News", "impact": "bullish",
+            reasons.append({"factor": "News", "impact": "bullish",
                             "text": f"News sentiment leans positive ({pos_n} positive, {neg_n} negative, {neu_n} neutral)."})
         elif neg_n > pos_n:
-            reasons.append({"factor": "Live News", "impact": "bearish",
+            reasons.append({"factor": "News", "impact": "bearish",
                             "text": f"News sentiment leans negative ({neg_n} negative, {pos_n} positive, {neu_n} neutral)."})
         else:
-            reasons.append({"factor": "Live News", "impact": "neutral",
+            reasons.append({"factor": "News", "impact": "neutral",
                             "text": f"Recent news flow is balanced ({total_n} headlines reviewed)."})
     score += news_pts
     if total_n > 0:
@@ -450,4 +465,5 @@ def analyze_stock(row, history, news_items):
             "total": total_n,
         },
         "reasons": reasons,
+        "price_jumps": price_jumps(history[-253:]),
     }

@@ -24,7 +24,7 @@ function loginForm(then) {
     catch (error) { problem.replaceChildren(errorNote(error)); }
     submit.disabled = false;
   } }, title, el("label", { className: "field" }, "Email", email), el("label", { className: "field" }, "Password (at least 8 characters)", password), problem, el("div", { className: "row" }, submit, other),
-    el("p", { className: "small", style: "margin:12px 0 0" }, "Accounts are stored only on this computer. Use a password you don't use anywhere else."));
+    el("p", { className: "small", style: "margin:12px 0 0" }, (state.meta.storage === "temporary" ? "This is a demo without permanent storage: your account and everything you save can disappear at any time, and you may be logged out without warning. " : "Accounts are stored only on this computer. ") + "Use a password you don't use anywhere else."));
 }
 const needLogin = (title, lead, reload) => [head(title, lead), loginForm(reload)];
 
@@ -35,6 +35,7 @@ export function accountPage(reload) {
     await api("/me", "DELETE"); await loadUser(); toast("Account deleted"); reload();
   }) }, "Delete account");
   return [head("Your account", `Logged in as ${state.user}.`),
+    state.meta.storage === "temporary" && el("div", { className: "note bad" }, "This demo has no permanent storage. Your account and everything you save can disappear at any time."),
     card("Your pages", el("div", { className: "row" }, el("a", { className: "button", href: "#/watchlist" }, "Watchlist"), el("a", { className: "button", href: "#/screens" }, "Saved screens"), el("a", { className: "button", href: "#/alerts" }, "Alerts"))),
     card("Manage", el("div", { className: "row" }, el("button", { type: "button", onclick: act(async () => { await api("/logout", "POST"); await loadUser(); toast("Logged out"); reload(); }) }, "Log out"), remove))];
 }
