@@ -125,8 +125,8 @@ Psx Research Hub/
 
 ### 1. Clone the repository
 ```bash
-git clone <YOUR_GITHUB_REPO_URL>
-cd "Psx Research Hub"
+git clone https://github.com/IHassanshaikh/Stocks-Research-Hub.git
+cd Stocks-Research-Hub
 ```
 
 ### 2. Create a virtual environment & install dependencies
